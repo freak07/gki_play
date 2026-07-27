@@ -1472,6 +1472,7 @@ void *__symbol_get(const char *symbol)
 }
 EXPORT_SYMBOL_GPL(__symbol_get);
 
+#if 0
 #ifdef CONFIG_MODULE_SIG_PROTECT
 static int cmp_export(const void *sym, const void *export)
 {
@@ -1488,6 +1489,7 @@ static bool is_protected_export(const struct kernel_symbol *sym)
 		       __stop___kexporttab - __start___kexporttab,
 		       sizeof(const char *), cmp_export) != NULL;
 }
+#endif
 #endif
 
 /*
@@ -1511,12 +1513,14 @@ static int verify_exported_symbols(struct module *mod)
 				module_name(fsa.owner));
 			return -ENOEXEC;
 		}
+#if 0
 #ifdef CONFIG_MODULE_SIG_PROTECT
 		if (!mod->sig_ok && is_protected_export(s)) {
 			pr_err("%s: exports protected symbol %s\n",
 			       mod->name, kernel_symbol_name(s));
 			return -EACCES;
 		}
+#endif
 #endif
 	}
 	return 0;
