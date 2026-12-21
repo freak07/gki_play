@@ -1274,12 +1274,14 @@ static const struct kernel_symbol *resolve_symbol(struct module *mod,
 	}
 
 #ifdef CONFIG_MODULE_SIG
-	if (fsa.is_protected && !mod->sig_ok) {
-		pr_warn("%s: Cannot use protected symbol %s\n",
-			mod->name, name);
-		fsa.sym = ERR_PTR(-EACCES);
-		goto getname;
-	}
+	/*
+	 * Custom build: modules on the stock system_dlkm are signed with the
+	 * GKI build key, which this kernel does not trust. Allow unsigned
+	 * modules to use protected symbols instead of failing with -EACCES.
+	 */
+	if (fsa.is_protected && !mod->sig_ok)
+		pr_debug("%s: using protected symbol %s without valid signature\n",
+			 mod->name, name);
 #endif
 
 	err = ref_module(mod, fsa.owner);
