@@ -60,8 +60,8 @@ struct ssg_data {
 	int congestion_threshold_rqs;
 	int max_tgroup_rqs;
 	int max_async_write_rqs;
-	unsigned int tgroup_shallow_depth;	/* thread group shallow depth for each tag map */
-	unsigned int async_write_shallow_depth;	/* async write shallow depth for each tag map */
+	unsigned int tgroup_shallow_depth;	/* thread group shallow depth (whole sbitmap) */
+	unsigned int async_write_shallow_depth;	/* async write shallow depth (whole sbitmap) */
 
 	/*
 	 * I/O context information for each request
@@ -115,7 +115,7 @@ struct ssg_blkg {
 
 	atomic_t current_rqs;
 	int max_available_rqs;
-	unsigned int shallow_depth; /* shallow depth for each tag map to get sched tag */
+	unsigned int shallow_depth; /* shallow depth (whole sbitmap) to get sched tag */
 };
 
 extern int ssg_blkcg_init(void);
@@ -123,7 +123,7 @@ extern void ssg_blkcg_exit(void);
 extern int ssg_blkcg_activate(struct request_queue *q);
 extern void ssg_blkcg_deactivate(struct request_queue *q);
 extern unsigned int ssg_blkcg_shallow_depth(struct request_queue *q);
-extern void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx);
+extern void ssg_blkcg_depth_updated(struct request_queue *q);
 extern void ssg_blkcg_inc_rq(struct blkcg_gq *blkg);
 extern void ssg_blkcg_dec_rq(struct blkcg_gq *blkg);
 extern bool ssg_blkcg_check_boost(struct blkcg_gq *blkg);
@@ -151,7 +151,7 @@ static inline unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
 	return 0;
 }
 
-static inline void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
+static inline void ssg_blkcg_depth_updated(struct request_queue *q)
 {
 }
 
