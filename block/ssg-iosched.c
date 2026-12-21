@@ -359,42 +359,46 @@ static void ssg_completed_request(struct request *rq, u64 now)
 	}
 }
 
-static void ssg_set_shallow_depth(struct ssg_data *ssg, struct blk_mq_tags *tags)
+/*
+ * Since 6.17 ("lib/sbitmap: convert shallow_depth from one word to the whole
+ * sbitmap") data->shallow_depth limits the whole sbitmap, not one word, so the
+ * old "/ map_nr" conversion is gone.
+ */
+static void ssg_set_shallow_depth(struct ssg_data *ssg, struct request_queue *q)
 {
-	unsigned int depth = tags->bitmap_tags.sb.depth;
-	unsigned int map_nr = tags->bitmap_tags.sb.map_nr;
+	unsigned int depth = q->nr_requests;
 
 	ssg->max_async_write_rqs =
 		max_t(int, depth * max_async_write_ratio / 100U, 1);
 	ssg->max_async_write_rqs =
 		min_t(int, ssg->max_async_write_rqs, MAX_ASYNC_WRITE_RQS);
-	ssg->async_write_shallow_depth =
-		max_t(unsigned int, ssg->max_async_write_rqs / map_nr, 1);
+	ssg->async_write_shallow_depth = ssg->max_async_write_rqs;
 
 	ssg->max_tgroup_rqs =
 		max_t(int, depth * max_tgroup_io_ratio / 100U, 1);
-	ssg->tgroup_shallow_depth =
-		max_t(unsigned int, ssg->max_tgroup_rqs / map_nr, 1);
+	ssg->tgroup_shallow_depth = ssg->max_tgroup_rqs;
+
+	blk_mq_set_min_shallow_depth(q, ssg->async_write_shallow_depth);
 }
 
-static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
+static void ssg_depth_updated(struct request_queue *q)
 {
-	struct request_queue *q = hctx->queue;
 	struct ssg_data *ssg = q->elevator->elevator_data;
-	struct blk_mq_tags *tags = hctx->sched_tags;
-	unsigned int depth = tags->bitmap_tags.sb.depth;
+	struct blk_mq_hw_ctx *hctx;
+	unsigned long i;
 
-	ssg->congestion_threshold_rqs = depth * congestion_threshold / 100U;
+	ssg->congestion_threshold_rqs = q->nr_requests * congestion_threshold / 100U;
 
 	kfree(ssg->rq_info);
-	init_ssg_rq_info(ssg, depth);
+	init_ssg_rq_info(ssg, q->nr_requests);
 
-	ssg_set_shallow_depth(ssg, tags);
-	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags,
-			ssg->async_write_shallow_depth);
+	ssg_set_shallow_depth(ssg, q);
 
-	ssg_blkcg_depth_updated(hctx);
-	ssg_wb_depth_updated(hctx);
+	ssg_blkcg_depth_updated(q);
+
+	/* the writeback helper is still per-hctx, as before */
+	queue_for_each_hw_ctx(q, hctx, i)
+		ssg_wb_depth_updated(hctx);
 }
 
 static inline bool ssg_op_is_async_write(unsigned int op)
@@ -452,18 +456,6 @@ static void ssg_limit_depth(unsigned int op, struct blk_mq_alloc_data *data)
 	data->shallow_depth = shallow_depth;
 }
 
-static int ssg_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
-{
-	struct ssg_data *ssg = hctx->queue->elevator->elevator_data;
-	struct blk_mq_tags *tags = hctx->sched_tags;
-
-	ssg_set_shallow_depth(ssg, tags);
-	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags,
-			ssg->async_write_shallow_depth);
-
-	return 0;
-}
-
 static void ssg_exit_queue(struct elevator_queue *e)
 {
 	struct ssg_data *ssg = e->elevator_data;
@@ -482,23 +474,17 @@ static void ssg_exit_queue(struct elevator_queue *e)
 /*
  * initialize elevator private data (ssg_data).
  */
-static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
+static int ssg_init_queue(struct request_queue *q, struct elevator_queue *eq)
 {
 	struct ssg_data *ssg;
-	struct elevator_queue *eq;
 
 	if (blk_queue_is_zoned(q))
 		return -EINVAL;
 
-	eq = elevator_alloc(q, e);
-	if (!eq)
-		return -ENOMEM;
-
+	/* elevator_queue is now allocated (and freed on error) by the core */
 	ssg = kzalloc_node(sizeof(*ssg), GFP_KERNEL, q->node);
-	if (!ssg) {
-		kobject_put(&eq->kobj);
+	if (!ssg)
 		return -ENOMEM;
-	}
 	eq->elevator_data = ssg;
 
 	ssg->queue = q;
@@ -532,6 +518,9 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 	blk_stat_enable_accounting(q);
 	//blk_sec_stat_account_init(q);
 	ssg_wb_init(ssg);
+
+	/* replaces the old per-hctx .init_hctx hook */
+	ssg_set_shallow_depth(ssg, q);
 
 	return 0;
 }
@@ -811,7 +800,6 @@ static struct elevator_type ssg_iosched = {
 		.has_work = ssg_has_work,
 		.limit_depth = ssg_limit_depth,
 		.depth_updated = ssg_depth_updated,
-		.init_hctx = ssg_init_hctx,
 		.init_sched = ssg_init_queue,
 		.exit_sched = ssg_exit_queue,
 	},
