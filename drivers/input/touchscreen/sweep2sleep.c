@@ -21,12 +21,12 @@ MODULE_LICENSE("GPL");
 // Double tap time window in milliseconds
 #define DT2S_TIMEOUT_MS    400
 
-// Target touch zone for a 1080 x 2340 display
-// Center is 540. We accept 400 pixels wide in the middle (340 to 740)
-#define DT2S_X_MIN         340
-#define DT2S_X_MAX         740
-// Bottom ~150 pixels of the screen (2340 - 150 = 2190)
-#define DT2S_Y_MIN         2190
+// Target touch zone for a 1272 x 2772 display
+// Center is 636. We accept ~472 pixels wide in the middle (400 to 872)
+#define DT2S_X_MIN         400
+#define DT2S_X_MAX         872
+// Bottom ~178 pixels of the screen (2772 - 178 = 2594)
+#define DT2S_Y_MIN         2594
 
 // 1 = enabled, 0 = disabled
 static int dt2s_switch = 1; 
@@ -111,7 +111,7 @@ static void dt2s_input_event(struct input_handle *handle, unsigned int type,
 
 /* Filter for your specific device */
 static int input_dev_filter(struct input_dev *dev) {
-    if (strstr(dev->name, "lxs_ts_finger")) {
+    if (strstr(dev->name, "gdix_input_agent")) {
         return 0; // Connect to this device
     } else {
         return 1; // Ignore all other devices
