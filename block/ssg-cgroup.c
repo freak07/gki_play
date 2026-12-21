@@ -61,19 +61,22 @@ static void ssg_blkcg_cpd_free(struct blkcg_policy_data *cpd)
 	kfree(ssg_blkcg);
 }
 
+/*
+ * Since 6.17 data->shallow_depth limits the whole sbitmap rather than a single
+ * word, so the limit is simply max_available_rqs (no "/ map_nr" any more), and
+ * the depth comes from q->nr_requests, which is the same for every hctx.
+ */
 static void ssg_blkg_set_shallow_depth(struct blkcg_gq *blkg,
-		struct blk_mq_tags *tags)
+		struct request_queue *q)
 {
 	unsigned int depth;
-	unsigned int map_nr;
 	struct ssg_blkg *ssg_blkg;
 	struct ssg_blkcg *ssg_blkcg;
 
-	if (!tags)
+	if (!q)
 		return;
 
-	depth = tags->bitmap_tags.sb.depth;
-	map_nr = tags->bitmap_tags.sb.map_nr;
+	depth = q->nr_requests;
 
 	if (depth < MIN_SCHED_TAGS)
 		return;
@@ -90,7 +93,7 @@ static void ssg_blkg_set_shallow_depth(struct blkcg_gq *blkg,
 	ssg_blkg->max_available_rqs =
 		depth * ssg_blkcg->max_available_ratio / 100U;
 	ssg_blkg->shallow_depth =
-		max_t(unsigned int, 1, ssg_blkg->max_available_rqs / map_nr);
+		max_t(unsigned int, 1, ssg_blkg->max_available_rqs);
 	spin_unlock(&ssg_blkcg->lock);
 }
 
@@ -109,16 +112,13 @@ static struct blkg_policy_data *ssg_blkcg_pd_alloc(struct gendisk *disk,
 static void ssg_blkcg_pd_init(struct blkg_policy_data *pd)
 {
 	struct ssg_blkg *ssg_blkg;
-	struct blk_mq_hw_ctx *hctx;
-	unsigned long i;
 
 	ssg_blkg = PD_TO_SSG_BLKG(pd);
 	if (IS_ERR_OR_NULL(ssg_blkg))
 		return;
 
 	atomic_set(&ssg_blkg->current_rqs, 0);
-	queue_for_each_hw_ctx(pd->blkg->q, hctx, i)
-		ssg_blkg_set_shallow_depth(pd->blkg, hctx->sched_tags);
+	ssg_blkg_set_shallow_depth(pd->blkg, pd->blkg->q);
 }
 
 static void ssg_blkcg_pd_free(struct blkg_policy_data *pd)
@@ -150,9 +150,8 @@ unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
 	return ssg_blkg->shallow_depth;
 }
 
-void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
+void ssg_blkcg_depth_updated(struct request_queue *q)
 {
-	struct request_queue *q = hctx->queue;
 	struct cgroup_subsys_state *pos_css;
 	struct blkcg_gq *blkg;
 	struct ssg_blkg *ssg_blkg;
@@ -164,7 +163,7 @@ void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
 			continue;
 
 		atomic_set(&ssg_blkg->current_rqs, 0);
-		ssg_blkg_set_shallow_depth(blkg, hctx->sched_tags);
+		ssg_blkg_set_shallow_depth(blkg, q);
 	}
 	rcu_read_unlock();
 }
@@ -203,27 +202,23 @@ bool ssg_blkcg_check_boost(struct blkcg_gq *blkg)
 	return ssg_blkcg->boost_on;
 }
 
-static void __ssg_blkcg_update_shallow_depth(struct blk_mq_hw_ctx *hctx)
+static void __ssg_blkcg_update_shallow_depth(struct request_queue *q)
 {
-	struct request_queue *q = hctx->queue;
 	struct cgroup_subsys_state *pos_css;
 	struct blkcg_gq *blkg;
 
 	rcu_read_lock();
 	blkg_for_each_descendant_pre(blkg, pos_css, q->root_blkg)
-		ssg_blkg_set_shallow_depth(blkg, hctx->sched_tags);
+		ssg_blkg_set_shallow_depth(blkg, q);
 	rcu_read_unlock();
 }
 
 static void ssg_blkcg_update_shallow_depth(struct blkcg *blkcg)
 {
 	struct blkcg_gq *blkg;
-	struct blk_mq_hw_ctx *hctx;
-	unsigned long i;
 
 	hlist_for_each_entry(blkg, &blkcg->blkg_list, blkcg_node)
-		queue_for_each_hw_ctx(blkg->q, hctx, i)
-			__ssg_blkcg_update_shallow_depth(hctx);
+		__ssg_blkcg_update_shallow_depth(blkg->q);
 }
 
 static int ssg_blkcg_show_max_available_ratio(struct seq_file *sf, void *v)
