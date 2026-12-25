@@ -213,16 +213,14 @@ static int verity_handle_err(struct dm_verity *v, enum verity_block_type type,
 	kobject_uevent_env(&disk_to_dev(dm_disk(md))->kobj, KOBJ_CHANGE, envp);
 
 out:
-	if (v->mode == DM_VERITY_MODE_LOGGING)
-		return 0;
-
-	if (v->mode == DM_VERITY_MODE_RESTART)
-		kernel_restart("dm-verity device corrupted");
-
-	if (v->mode == DM_VERITY_MODE_PANIC)
-		panic("dm-verity device corrupted");
-
-	return 1;
+	/*
+	 * Force logging-only behaviour for every verity mode: the mismatch is
+	 * still recorded in device status via v->hash_failed above, but we
+	 * never restart, panic, or fail the read. This neutralises
+	 * restart_on_corruption so modified dm-verity-backed partitions
+	 * (notably vendor_dlkm and system_dlkm) can be mounted and read.
+	 */
+	return 0;
 }
 
 /*
