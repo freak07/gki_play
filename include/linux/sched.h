@@ -1690,7 +1690,8 @@ struct task_struct {
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
-	ANDROID_KABI_RESERVE(4);
+	/* SCHED_INTERACTION_BOOST: jiffies when the cold launch boost ends, 0 = none */
+	ANDROID_KABI_USE(4, unsigned long cold_launch_boost_end);
 
 #ifdef CONFIG_RV
 	/*
