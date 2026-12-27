@@ -21,6 +21,7 @@
 #include <linux/sched/task_flags.h>
 #include <linux/sched/task.h>
 #include <linux/sched/topology.h>
+#include <linux/sched/topapp.h>
 
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
@@ -4057,5 +4058,60 @@ static inline bool cpu_busy_with_softirqs(int cpu)
 	return false;
 }
 #endif /* CONFIG_RT_SOFTIRQ_AWARE_SCHED */
+
+#ifdef CONFIG_SCHED_TOPAPP_HINT
+extern struct task_group *sched_top_app_tg;
+void sched_topapp_css_online(struct cgroup_subsys_state *css);
+void sched_topapp_css_released(struct cgroup_subsys_state *css);
+void sched_topapp_attach(struct cgroup_taskset *tset);
+
+/*
+ * Is @p in the top-app cpu cgroup? Cheap pointer compare; call with
+ * rq->lock or p->pi_lock held (same rules as task_group()).
+ */
+static inline bool task_in_top_app_cgroup(struct task_struct *p)
+{
+	struct task_group *tg = READ_ONCE(sched_top_app_tg);
+
+	return tg && task_group(p) == tg;
+}
+#else
+static inline void sched_topapp_css_online(struct cgroup_subsys_state *css) { }
+static inline void sched_topapp_css_released(struct cgroup_subsys_state *css) { }
+static inline void sched_topapp_attach(struct cgroup_taskset *tset) { }
+static inline bool task_in_top_app_cgroup(struct task_struct *p) { return false; }
+#endif
+
+#ifdef CONFIG_SCHED_INTERACTION_BOOST
+extern unsigned int sysctl_sched_swipe_boost;
+extern unsigned int sysctl_sched_boost_split;
+extern unsigned int sysctl_sched_short_slice_debug;
+extern unsigned int sysctl_sched_launch_boost_ms;
+
+void sched_mark_launch(struct task_struct *p);
+bool sched_task_cpu_allowed(struct task_struct *p, int cpu);
+
+/* Top app while a swipe/tap is active: gets the (cheap) boost on all threads. */
+static inline bool should_boost_task(struct task_struct *p)
+{
+	if (!READ_ONCE(sysctl_sched_swipe_boost))
+		return false;
+	if (sched_get_current_swipe() == SWIPE_NONE)
+		return false;
+	return sched_task_is_top_app_proc(p);
+}
+
+/* Main thread of a process zygote forked less than sched_launch_boost_ms ago. */
+static inline bool task_launch_boosted(struct task_struct *p)
+{
+	unsigned long end = READ_ONCE(p->cold_launch_boost_end);
+
+	return end && time_before(jiffies, end);
+}
+#else
+static inline void sched_mark_launch(struct task_struct *p) { }
+static inline bool should_boost_task(struct task_struct *p) { return false; }
+static inline bool task_launch_boosted(struct task_struct *p) { return false; }
+#endif /* CONFIG_SCHED_INTERACTION_BOOST */
 
 #endif /* _KERNEL_SCHED_SCHED_H */

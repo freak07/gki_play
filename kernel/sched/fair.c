@@ -1171,6 +1171,121 @@ int sched_update_scaling(void)
 
 static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
 
+#ifdef CONFIG_SCHED_INTERACTION_BOOST
+/*
+ * Boosted tasks (see should_boost_task()) request a shorter slice. In EEVDF a
+ * shorter request means an earlier virtual deadline, i.e. lower scheduling
+ * latency, without giving the task more bandwidth (that is set by its weight).
+ * It also makes the task a candidate for PREEMPT_SHORT wakeup preemption.
+ *
+ * Must be re-evaluated whenever the slice is (re)assigned, i.e. at placement
+ * and at each new request in update_deadline(); otherwise a boosted task that
+ * keeps running falls back to the default slice after its first request.
+ *
+ * Only the latency critical threads get it: for the top app that is the UI
+ * thread (thread group leader) and the RenderThread; GC, JIT and worker pools
+ * of the same process keep the default slice.
+ */
+static inline bool should_short_slice_task(struct task_struct *p)
+{
+	if (!should_boost_task(p))
+		return false;
+
+	/* UI thread */
+	if (p->pid == p->tgid)
+		return true;
+
+	/* Exact match, including the terminating NUL */
+	return !strncmp(p->comm, "RenderThread", sizeof("RenderThread"));
+}
+
+/*
+ * Split boost.
+ *
+ * should_boost_task() covers every thread of the top app during touch. The
+ * cheap parts of the boost (uclamp in core.c, no down-migration in the load
+ * balancer) apply to all of them, as image decoders, binder and worker
+ * threads are often on the frame's critical path.
+ *
+ * The parts that are taken from other tasks -- preempting any non-boosted
+ * task at wakeup, protecting the running task from being preempted, grabbing
+ * the biggest idle CPU, and bypassing the vendor's pick -- only go to the
+ * threads that produce the frame: UI thread and RenderThread.
+ *
+ * kernel.sched_boost_split = 0 gives these to the whole top app again.
+ */
+static inline bool should_boost_critical_task(struct task_struct *p)
+{
+	if (!READ_ONCE(sysctl_sched_boost_split))
+		return should_boost_task(p);
+
+	return should_short_slice_task(p);
+}
+
+static DEFINE_RATELIMIT_STATE(short_slice_skip_rs, 5 * HZ, 10);
+
+/*
+ * Debug only, enabled with kernel.sched_short_slice_debug=1.
+ * Called with the rq lock held: printk_deferred() only.
+ * Logs transitions (default -> short, short -> default) plus a rate limited
+ * sample of boosted top-app threads that were not selected.
+ */
+static noinline void short_slice_debug(struct task_struct *p, u64 old_slice,
+				       u64 new_slice)
+{
+	u64 base = sysctl_sched_base_slice;
+	bool was_short = old_slice < base;
+	bool is_short = new_slice < base;
+
+	if (is_short && !was_short) {
+		printk_deferred(KERN_INFO
+			"short_slice: + %-16s pid=%-6d app=%-16s tgid=%-6d [%s] slice=%lluus cpu=%d\n",
+			p->comm, p->pid, p->group_leader->comm, p->tgid,
+			p->pid == p->tgid ? "ui" : "render",
+			new_slice / NSEC_PER_USEC, task_cpu(p));
+	} else if (was_short && !is_short) {
+		printk_deferred(KERN_INFO
+			"short_slice: - %-16s pid=%-6d app=%-16s tgid=%-6d slice=%lluus\n",
+			p->comm, p->pid, p->group_leader->comm, p->tgid,
+			new_slice / NSEC_PER_USEC);
+	} else if (!is_short && should_boost_task(p) &&
+		   __ratelimit(&short_slice_skip_rs)) {
+		printk_deferred(KERN_INFO
+			"short_slice: skip %-16s pid=%-6d app=%-16s tgid=%-6d (boosted, not ui/render)\n",
+			p->comm, p->pid, p->group_leader->comm, p->tgid);
+	}
+}
+
+static inline void update_entity_slice(struct sched_entity *se)
+{
+	u64 old_slice = se->slice;
+	struct task_struct *p;
+
+	if (!se->custom_slice)
+		se->slice = sysctl_sched_base_slice;
+
+	if (!entity_is_task(se))
+		return;
+
+	p = task_of(se);
+
+	/* 1/4 slice; never lengthen an already shorter custom slice */
+	if (unlikely(should_short_slice_task(p)))
+		se->slice = min_t(u64, se->slice, sysctl_sched_base_slice >> 2);
+
+	if (unlikely(READ_ONCE(sysctl_sched_short_slice_debug)))
+		short_slice_debug(p, old_slice, se->slice);
+}
+#else
+static inline bool should_boost_critical_task(struct task_struct *p) { return false; }
+
+static inline void update_entity_slice(struct sched_entity *se)
+{
+	if (!se->custom_slice)
+		se->slice = sysctl_sched_base_slice;
+}
+#endif /* CONFIG_SCHED_INTERACTION_BOOST */
+
 /*
  * XXX: strictly: vd_i += N*r_i/w_i such that: vd_i > ve_i
  * this is probably good enough.
@@ -1191,8 +1306,7 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	 * nice) while the request time r_i is determined by
 	 * sysctl_sched_base_slice.
 	 */
-	if (!se->custom_slice)
-		se->slice = sysctl_sched_base_slice;
+	update_entity_slice(se);
 
 	/*
 	 * EEVDF: vd_i = ve_i + r_i / w_i
@@ -5410,8 +5524,8 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	u64 vslice, vruntime = avg_vruntime(cfs_rq);
 	s64 lag = 0;
 
-	if (!se->custom_slice)
-		se->slice = sysctl_sched_base_slice;
+	/* 1/4 slice for boosted tasks -> earlier deadline */
+	update_entity_slice(se);
 	vslice = calc_delta_fair(se->slice, se);
 
 	/*
@@ -8879,6 +8993,48 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	/* SD_flags and WF_flags share the first nibble */
 	int sd_flag = wake_flags & 0xF;
 
+#ifdef CONFIG_SCHED_INTERACTION_BOOST
+	if (unlikely(should_boost_critical_task(p))) {
+		int idle_cpu = -1, least_loaded_cpu = -1;
+		unsigned long min_util = ULONG_MAX, max_cap = 0;
+		int i;
+
+		/*
+		 * Only CPUs the task may run on: a halted CPU (WALT core
+		 * control) is idle and often the biggest one, but
+		 * select_task_rq() would reject it and fall back to any
+		 * allowed CPU.
+		 */
+		for_each_cpu_and(i, p->cpus_ptr, cpu_active_mask) {
+			if (!sched_task_cpu_allowed(p, i))
+				continue;
+
+			if (available_idle_cpu(i)) {
+				unsigned long cap = arch_scale_cpu_capacity(i);
+
+				if (cap > max_cap) {
+					max_cap = cap;
+					idle_cpu = i;
+				}
+			} else if (idle_cpu == -1) {
+				/* least utilized CPU of the SoC as fallback */
+				unsigned long util = cpu_util_cfs(i);
+
+				if (util < min_util) {
+					min_util = util;
+					least_loaded_cpu = i;
+				}
+			}
+		}
+
+		/* 1. biggest idle CPU, 2. least loaded CPU, 3. normal path */
+		if (idle_cpu >= 0)
+			return idle_cpu;
+		if (least_loaded_cpu >= 0)
+			return least_loaded_cpu;
+	}
+#endif
+
 	if (trace_android_rvh_select_task_rq_fair_enabled() &&
 	    !(sd_flag & SD_BALANCE_FORK))
 		sync_entity_load_avg(&p->se);
@@ -9085,6 +9241,20 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 	find_matching_se(&se, &pse);
 	WARN_ON_ONCE(!pse);
 
+	if (IS_ENABLED(CONFIG_SCHED_INTERACTION_BOOST)) {
+		bool p_crit = should_boost_critical_task(p);
+
+		if (unlikely(p_crit != should_boost_critical_task(donor))) {
+			/* 1. Waking frame-critical task preempts a normal task */
+			if (p_crit) {
+				do_preempt_short = true;
+				goto preempt;
+			}
+			/* 2. Running frame-critical task isn't preempted by normal tasks */
+			return;
+		}
+	}
+
 	cse_is_idle = se_is_idle(se);
 	pse_is_idle = se_is_idle(pse);
 
@@ -9194,7 +9364,9 @@ again:
 	trace_android_rvh_before_pick_task_fair(rq, &p, prev, rf);
 	if (!p) {
 		p = pick_task_fair(rq, rf);
-		trace_android_rvh_replace_next_task_fair(rq, &p, prev);
+		/* EEVDF picked a frame-critical task: don't let the vendor replace it */
+		if (!p || likely(!should_boost_critical_task(p)))
+			trace_android_rvh_replace_next_task_fair(rq, &p, prev);
 	}
 	if (!p)
 		goto idle;
@@ -9703,6 +9875,11 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	lockdep_assert_rq_held(env->src_rq);
 	if (p->sched_task_hot)
 		p->sched_task_hot = 0;
+
+	/* Never move a boosted task to a lower capacity CPU */
+	if (unlikely(should_boost_task(p)) &&
+	    arch_scale_cpu_capacity(env->dst_cpu) < arch_scale_cpu_capacity(env->src_cpu))
+		return 0;
 
 	trace_android_rvh_can_migrate_task(p, env->dst_cpu, &can_migrate);
 	if (!can_migrate)

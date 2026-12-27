@@ -93,6 +93,7 @@
 #include <linux/sched/coredump.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/stat.h>
+#include <linux/sched/topapp.h>
 #include <linux/posix-timers.h>
 #include <linux/time_namespace.h>
 #include <linux/resctrl.h>
@@ -1216,6 +1217,8 @@ static int __set_oom_adj(struct file *file, int oom_adj, bool legacy)
 	}
 err_unlock:
 	mutex_unlock(&oom_adj_mutex);
+	if (!err)
+		sched_topapp_oom_adj_changed(task);
 	put_task_struct(task);
 	return err;
 }

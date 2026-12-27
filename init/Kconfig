@@ -1191,6 +1191,29 @@ config UCLAMP_TASK_GROUP
 
 	  If in doubt, say N.
 
+config SCHED_TOPAPP_HINT
+	bool "Track Android top-app process for the scheduler"
+	depends on CGROUP_SCHED && PROC_FS
+	help
+	  Detect the cpu cgroup named "top-app" (created by Android's
+	  libprocessgroup) and record the process that ActivityManager moves
+	  into it, so scheduler code can tell which app is in the foreground.
+	  Exposes /proc/sched_top_app for debugging.
+
+config SCHED_INTERACTION_BOOST
+	bool "Boost the top app during touch interaction and app launch"
+	depends on SCHED_TOPAPP_HINT && UCLAMP_TASK && SMP
+	default y
+	help
+	  While the touchscreen driver reports a swipe or tap, the top app
+	  gets a uclamp.min boost, is kept off smaller CPUs, and its UI thread
+	  and RenderThread get a short EEVDF slice, wakeup preemption and the
+	  biggest idle CPU. Processes forked by zygote get uclamp.min = 1024
+	  for kernel.sched_launch_boost_ms after a cold launch.
+
+	  Tunables: kernel.sched_swipe_boost, kernel.sched_boost_split,
+	  kernel.sched_launch_boost_ms, kernel.sched_short_slice_debug.
+
 config CGROUP_PIDS
 	bool "PIDs controller"
 	help

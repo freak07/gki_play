@@ -1740,6 +1740,58 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
  *   group or in an autogroup
  * - the system default clamp value, defined by the sysadmin
  */
+#ifdef CONFIG_SCHED_INTERACTION_BOOST
+/*
+ * uclamp.min boost:
+ *  - cold launch: 1024 for the new app's main thread,
+ *  - otherwise, the top app during a swipe/tap, by interaction type.
+ */
+static inline void uclamp_interaction_boost(struct task_struct *p,
+					    struct uclamp_se *uc_req)
+{
+	unsigned int boost_val;
+	int swipe;
+
+	if (unlikely(READ_ONCE(p->cold_launch_boost_end))) {
+		if (task_launch_boosted(p)) {
+			uclamp_se_set(uc_req, SCHED_CAPACITY_SCALE, false);
+			return;
+		}
+		/* window passed */
+		WRITE_ONCE(p->cold_launch_boost_end, 0);
+	}
+
+	if (!READ_ONCE(sysctl_sched_swipe_boost))
+		return;
+
+	swipe = sched_get_current_swipe();
+	if (likely(swipe == SWIPE_NONE) || !is_drm_top_app(p))
+		return;
+
+	switch (swipe) {
+	case SWIPE_LIGHT:
+		boost_val = 300;	/* ~30% capacity */
+		break;
+	case SWIPE_MIDDLE:
+		boost_val = 512;	/* ~50% capacity */
+		break;
+	case SWIPE_STRONG:
+	case SWIPE_TAP:
+		boost_val = 668;	/* ~65% capacity */
+		break;
+	default:
+		return;
+	}
+
+	if (boost_val > uc_req->value)
+		uclamp_se_set(uc_req, min_t(unsigned int, boost_val,
+					    SCHED_CAPACITY_SCALE), false);
+}
+#else
+static inline void uclamp_interaction_boost(struct task_struct *p,
+					    struct uclamp_se *uc_req) { }
+#endif
+
 static inline struct uclamp_se
 uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 {
@@ -1751,6 +1803,9 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 	trace_android_rvh_uclamp_eff_get(p, clamp_id, &uc_max, &uc_eff, &ret);
 	if (ret)
 		return uc_eff;
+
+	if (clamp_id == UCLAMP_MIN)
+		uclamp_interaction_boost(p, &uc_req);
 
 	/* System default restrictions always apply */
 	if (unlikely(uc_req.value > uc_max.value))
@@ -2652,6 +2707,18 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 	/* But are allowed during online. */
 	return cpu_online(cpu);
 }
+
+#ifdef CONFIG_SCHED_INTERACTION_BOOST
+/*
+ * For placement done outside of select_task_rq(), which is the only caller
+ * that falls back when the chosen CPU is not allowed: the boosted wakeup
+ * path. Includes the vendor check, e.g. WALT's halted CPUs.
+ */
+bool sched_task_cpu_allowed(struct task_struct *p, int cpu)
+{
+	return is_cpu_allowed(p, cpu);
+}
+#endif
 
 /*
  * This is how migration works:
@@ -5464,6 +5531,8 @@ void wake_up_new_task(struct task_struct *p)
 	int wake_flags = WF_FORK;
 
 	trace_android_rvh_wake_up_new_task(p);
+
+	sched_mark_launch(p);
 
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
 	WRITE_ONCE(p->__state, TASK_RUNNING);
@@ -10281,6 +10350,8 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 	if (parent)
 		sched_online_group(tg, parent);
 
+	sched_topapp_css_online(css);
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	/* Propagate the effective uclamp value for the new group */
 	guard(mutex)(&uclamp_mutex);
@@ -10303,6 +10374,7 @@ static void cpu_cgroup_css_released(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 
+	sched_topapp_css_released(css);
 	sched_release_group(tg);
 }
 
@@ -10344,6 +10416,7 @@ static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 	cgroup_taskset_for_each(task, css, tset)
 		sched_move_task(task, false);
 
+	sched_topapp_attach(tset);
 	trace_android_rvh_cpu_cgroup_attach(tset);
 }
 
