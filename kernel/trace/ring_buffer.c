@@ -21,6 +21,7 @@
 #include <linux/kthread.h>	/* for self test */
 #include <linux/module.h>
 #include <linux/percpu.h>
+#include <linux/panic.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -1253,6 +1254,7 @@ EXPORT_SYMBOL_GPL(ring_buffer_normalize_time_stamp);
 #define RB_PAGE_NORMAL		0UL
 #define RB_PAGE_HEAD		1UL
 #define RB_PAGE_UPDATE		2UL
+#define RB_PAGE_HEAD_UPDATE	(RB_PAGE_HEAD | RB_PAGE_UPDATE)
 
 
 #define RB_FLAG_MASK		3UL
@@ -1400,6 +1402,15 @@ static int rb_head_page_set_head(struct ring_buffer_per_cpu *cpu_buffer,
 {
 	return rb_head_page_set(cpu_buffer, head, prev,
 				old_flag, RB_PAGE_HEAD);
+}
+
+static int rb_head_page_set_head_update(struct ring_buffer_per_cpu *cpu_buffer,
+					struct buffer_page *head,
+					struct buffer_page *prev,
+					int old_flag)
+{
+	return rb_head_page_set(cpu_buffer, head, prev,
+				old_flag, RB_PAGE_HEAD_UPDATE);
 }
 
 static int rb_head_page_set_normal(struct ring_buffer_per_cpu *cpu_buffer,
@@ -2306,8 +2317,17 @@ static int __rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
 	 * memory. It may not be accurate. But we don't care, we just want
 	 * to prevent doing any allocation when it is obvious that it is
 	 * not going to succeed.
+	 *
+	 * With CONFIG_DEFERRED_STRUCT_PAGE_INIT, si_mem_available()
+	 * will reflect the actual available memory only after
+	 * SYSTEM_FREEING_INITMEM.
 	 */
-	i = si_mem_available();
+	if (IS_ENABLED(CONFIG_DEFERRED_STRUCT_PAGE_INIT) &&
+	    unlikely(system_state < SYSTEM_FREEING_INITMEM))
+		i = LONG_MAX;
+	else
+		i = si_mem_available();
+
 	if (i < nr_pages)
 		return -ENOMEM;
 
@@ -3481,18 +3501,23 @@ rb_handle_head_page(struct ring_buffer_per_cpu *cpu_buffer,
 	type = rb_head_page_set_update(cpu_buffer, next_page, tail_page,
 				       RB_PAGE_HEAD);
 
+	/* We have interrupted an update */
+	if (type == RB_PAGE_HEAD_UPDATE)
+		type = rb_head_page_set_update(cpu_buffer, next_page, tail_page,
+					       RB_PAGE_HEAD_UPDATE);
+
 	/*
 	 * type can be one of four:
-	 *  NORMAL - an interrupt already moved it for us
-	 *  HEAD   - we are the first to get here.
-	 *  UPDATE - we are the interrupt interrupting
-	 *           a current move.
-	 *  MOVED  - a reader on another CPU moved the next
-	 *           pointer to its reader page. Give up
-	 *           and try again.
+	 *  NORMAL      - an interrupt already moved it for us
+	 *  HEAD	- we are the first to get here.
+	 *  UPDATE |    - we are the interrupt interrupting a current move
+	 *  HEAD_UPDATE
+	 *  MOVED	- a reader on another CPU moved the next pointer to its
+	 *		  reader page. Give up and try again.
 	 */
 
 	switch (type) {
+	case RB_PAGE_HEAD_UPDATE:
 	case RB_PAGE_HEAD:
 		/*
 		 * We changed the head to UPDATE, thus
@@ -3555,8 +3580,8 @@ rb_handle_head_page(struct ring_buffer_per_cpu *cpu_buffer,
 	new_head = next_page;
 	rb_inc_page(&new_head);
 
-	ret = rb_head_page_set_head(cpu_buffer, new_head, next_page,
-				    RB_PAGE_NORMAL);
+	ret = rb_head_page_set_head_update(cpu_buffer, new_head, next_page,
+					   RB_PAGE_NORMAL);
 
 	/*
 	 * Valid returns are:
@@ -3567,7 +3592,7 @@ rb_handle_head_page(struct ring_buffer_per_cpu *cpu_buffer,
 	 *               the page forward again.
 	 */
 	switch (ret) {
-	case RB_PAGE_HEAD:
+	case RB_PAGE_HEAD_UPDATE:
 	case RB_PAGE_NORMAL:
 		/* OK */
 		break;
@@ -3581,7 +3606,7 @@ rb_handle_head_page(struct ring_buffer_per_cpu *cpu_buffer,
 	 * set the head up, then more interrupts came in
 	 * and moved it again. When we get back here,
 	 * the page would have been set to NORMAL but we
-	 * just set it back to HEAD.
+	 * just set it back to HEAD_UPDATE.
 	 *
 	 * How do you detect this? Well, if that happened
 	 * the tail page would have moved.
@@ -3598,21 +3623,46 @@ rb_handle_head_page(struct ring_buffer_per_cpu *cpu_buffer,
 		    buffer_tail_page != next_page)
 			rb_head_page_set_normal(cpu_buffer, new_head,
 						next_page,
-						RB_PAGE_HEAD);
+						RB_PAGE_HEAD_UPDATE);
 	}
 
-	/*
-	 * If this was the outer most commit (the one that
-	 * changed the original pointer from HEAD to UPDATE),
-	 * then it is up to us to reset it to NORMAL.
-	 */
-	if (type == RB_PAGE_HEAD) {
+	/* If this commit set the UPDATE link, reset it to NORMAL */
+	if (type == RB_PAGE_HEAD || type == RB_PAGE_HEAD_UPDATE) {
 		ret = rb_head_page_set_normal(cpu_buffer, next_page,
 					      tail_page,
 					      RB_PAGE_UPDATE);
 		if (RB_WARN_ON(cpu_buffer,
 			       ret != RB_PAGE_UPDATE))
 			return -1;
+	}
+
+	/*
+	 * If this was the outer most commit, it can now reset HEAD_UPDATE back
+	 * to HEAD, effectively releasing the reader.
+	 */
+	if (type == RB_PAGE_HEAD) {
+		struct buffer_page *prev_page = next_page;
+
+		while (1) {
+			/* Interrupts might have moved the head further */
+			while (!rb_is_head_page(new_head, &prev_page->list)) {
+				prev_page = new_head;
+				rb_inc_page(&new_head);
+				if (RB_WARN_ON(cpu_buffer, prev_page == next_page))
+					return -1;
+			}
+
+			/* Try to release the reader */
+			ret = rb_head_page_set_head(cpu_buffer, new_head, prev_page,
+						    RB_PAGE_HEAD_UPDATE);
+			if (ret == RB_PAGE_HEAD_UPDATE)
+				break;
+			if (ret == RB_PAGE_NORMAL)
+				continue;
+
+			RB_WARN_ON(cpu_buffer, 1);
+			return -1;
+		}
 	}
 
 	return 0;
@@ -5540,38 +5590,52 @@ rb_update_iter_read_stamp(struct ring_buffer_iter *iter,
 	}
 }
 
-static bool rb_read_writer_meta_page(struct ring_buffer_per_cpu *cpu_buffer)
+static void rb_read_writer_meta_page(struct ring_buffer_per_cpu *cpu_buffer)
 {
-	local_set(&cpu_buffer->entries, READ_ONCE(cpu_buffer->meta_page->entries));
-	local_set(&cpu_buffer->overrun, READ_ONCE(cpu_buffer->meta_page->overrun));
+	unsigned long entries = READ_ONCE(cpu_buffer->meta_page->entries);
+	unsigned long overrun = READ_ONCE(cpu_buffer->meta_page->overrun);
+
+	/*
+	 * The writer updates page::commit before meta::entries, so
+	 * cpu_buffer->read can exceed meta::entries.
+	 */
+	local_set(&cpu_buffer->entries, max(entries, overrun + cpu_buffer->read));
+	local_set(&cpu_buffer->overrun, overrun);
 	local_set(&cpu_buffer->pages_touched, READ_ONCE(meta_pages_touched(cpu_buffer->meta_page)));
 	local_set(&cpu_buffer->pages_lost, READ_ONCE(meta_pages_lost(cpu_buffer->meta_page)));
 	/*
 	 * No need to get the "read" field, it can be tracked here as any
 	 * reader will have to go through a rign_buffer_per_cpu.
 	 */
-
-	return rb_num_of_entries(cpu_buffer);
 }
 
 static struct buffer_page *
 __rb_get_reader_page_from_writer(struct ring_buffer_per_cpu *cpu_buffer)
 {
+	unsigned long min_entries;
 	u32 prev_reader;
 
-	if (!rb_read_writer_meta_page(cpu_buffer))
-		return NULL;
+	rb_read_writer_meta_page(cpu_buffer);
+
+	/*
+	 * Order meta::entries read before page::commit, paired with
+	 * tracing_commit_entry().
+	 */
+	smp_rmb();
 
 	/* More to read on the reader page */
-	if (cpu_buffer->reader_page->read < rb_page_size(cpu_buffer->reader_page)) {
-		if (cpu_buffer->reader_page->read == 0)
-			cpu_buffer->read_stamp = cpu_buffer->reader_page->page->time_stamp;
-		return cpu_buffer->reader_page;
-	}
+	if (cpu_buffer->reader_page->read < rb_page_size(cpu_buffer->reader_page))
+		goto out;
 
-	prev_reader = cpu_buffer->meta_page->reader.id;
-	if (cpu_buffer->meta_page->reader.id == cpu_buffer->reader_page->id)
-		WARN_ON(cpu_buffer->writer->get_reader_page(cpu_buffer->cpu));
+	if (!rb_num_of_entries(cpu_buffer))
+		return NULL;
+
+	prev_reader = cpu_buffer->reader_page->id;
+	if (cpu_buffer->meta_page->reader.id == prev_reader &&
+	    cpu_buffer->writer->get_reader_page(cpu_buffer->cpu)) {
+		pr_warn_ratelimited("Writer reader page swap failed\n");
+		return NULL;
+	}
 
 	/* nr_pages doesn't include the reader page */
 	if (cpu_buffer->meta_page->reader.id > cpu_buffer->nr_pages) {
@@ -5579,18 +5643,35 @@ __rb_get_reader_page_from_writer(struct ring_buffer_per_cpu *cpu_buffer)
 		return NULL;
 	}
 
+	if (prev_reader == cpu_buffer->meta_page->reader.id)
+		return NULL;
+
 	cpu_buffer->reader_page->page =
 		(void *)cpu_buffer->subbuf_ids[cpu_buffer->meta_page->reader.id];
 	cpu_buffer->reader_page->id = cpu_buffer->meta_page->reader.id;
 	cpu_buffer->reader_page->read = 0;
-	cpu_buffer->read_stamp = cpu_buffer->reader_page->page->time_stamp;
 	cpu_buffer->lost_events = cpu_buffer->meta_page->reader.lost_events;
-
-	WARN_ON(!IS_ENABLED(CONFIG_PKVM_DUMP_TRACE_ON_PANIC) &&
-		prev_reader == cpu_buffer->meta_page->reader.id);
 
 	if (!rb_page_size(cpu_buffer->reader_page))
 		return NULL;
+
+out:
+	/*
+	 * Order page::commit read before page::data and page::time_stamp,
+	 * paired with tracing_commit_entry().
+	 */
+	smp_rmb();
+
+	/*
+	 * At least one unread event is committed on reader_page; account for it
+	 * before rb_advance_reader() increments cpu_buffer->read.
+	 */
+	min_entries = local_read(&cpu_buffer->overrun) + cpu_buffer->read + 1;
+	if ((unsigned long)local_read(&cpu_buffer->entries) < min_entries)
+		local_set(&cpu_buffer->entries, min_entries);
+
+	if (!cpu_buffer->reader_page->read)
+		cpu_buffer->read_stamp = cpu_buffer->reader_page->page->time_stamp;
 
 	return cpu_buffer->reader_page;
 }
@@ -6003,7 +6084,7 @@ EXPORT_SYMBOL_GPL(ring_buffer_iter_peek);
 
 static inline bool rb_reader_lock(struct ring_buffer_per_cpu *cpu_buffer)
 {
-	if (likely(!in_nmi())) {
+	if (likely(!in_nmi() && !panic_on_this_cpu())) {
 		raw_spin_lock(&cpu_buffer->reader_lock);
 		return true;
 	}
@@ -6354,7 +6435,6 @@ rb_reset_cpu(struct ring_buffer_per_cpu *cpu_buffer)
 			return;
 
 		cpu_buffer->writer->reset(cpu_buffer->cpu);
-		rb_read_writer_meta_page(cpu_buffer);
 
 		/* Read related values, not covered by the meta-page */
 		local_set(&cpu_buffer->pages_read, 0);
@@ -6362,6 +6442,8 @@ rb_reset_cpu(struct ring_buffer_per_cpu *cpu_buffer)
 		cpu_buffer->read_bytes = 0;
 		cpu_buffer->last_overrun = 0;
 		cpu_buffer->reader_page->read = 0;
+
+		rb_read_writer_meta_page(cpu_buffer);
 
 		return;
 	}
@@ -6608,7 +6690,8 @@ int ring_buffer_poll_writer(struct trace_buffer *buffer, int cpu)
 		cpu_buffer = buffer->buffers[cpu];
 
 		raw_spin_lock_irqsave(&cpu_buffer->reader_lock, flags);
-		if (rb_read_writer_meta_page(cpu_buffer))
+		rb_read_writer_meta_page(cpu_buffer);
+		if (rb_num_of_entries(cpu_buffer))
 			rb_wakeups(buffer, cpu_buffer);
 		raw_spin_unlock_irqrestore(&cpu_buffer->reader_lock, flags);
 
@@ -7165,6 +7248,8 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 	/* Size of a subbuf cannot be greater than the write counter */
 	if (psize > RB_WRITE_MASK + 1)
 		return -EINVAL;
+
+	guard(cpus_read_lock)();
 
 	/* prevent another thread from changing buffer sizes */
 	guard(mutex)(&buffer->mutex);
@@ -7804,8 +7889,7 @@ int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
 	buffer->buffers[cpu] =
 		rb_allocate_cpu_buffer(buffer, nr_pages, cpu);
 	if (!buffer->buffers[cpu]) {
-		WARN(1, "failed to allocate ring buffer on CPU %u\n",
-		     cpu);
+		pr_warn("failed to allocate ring buffer on CPU %u\n", cpu);
 		return -ENOMEM;
 	}
 	smp_wmb();

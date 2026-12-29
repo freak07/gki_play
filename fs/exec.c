@@ -31,8 +31,8 @@
 #include <linux/stat.h>
 #include <linux/fcntl.h>
 #include <linux/futex.h>
-#include <linux/android_kabi.h>
 #include <linux/swap.h>
+#include <linux/android_kabi.h>
 
 ANDROID_KABI_DECLONLY(robust_list_head);
 #include <linux/string.h>
@@ -88,6 +88,10 @@ ANDROID_KABI_DECLONLY(robust_list_head);
 
 /* For vma exec functions. */
 #include "../mm/internal.h"
+
+#include <linux/android_kabi.h>
+/* Keep KMI CRCs stable after adding the <linux/futex.h> include */
+ANDROID_KABI_DECLONLY(robust_list_head);
 
 static int bprm_creds_from_file(struct linux_binprm *bprm);
 
@@ -1144,6 +1148,13 @@ int begin_new_exec(struct linux_binprm * bprm)
 	 */
 	bprm->point_of_no_return = true;
 
+	/*
+	 * Cancel any io_uring activity across execve. This runs task work
+	 * that may still create an io-wq worker, so do it while de_thread()
+	 * can still zap it.
+	 */
+	io_uring_task_cancel();
+
 	/* Make this the only thread in the thread group */
 	retval = de_thread(me);
 	if (retval)
@@ -1160,10 +1171,6 @@ int begin_new_exec(struct linux_binprm * bprm)
 
 	/* see the comment in check_unsafe_exec() */
 	current->fs->in_exec = 0;
-	/*
-	 * Cancel any io_uring activity across execve
-	 */
-	io_uring_task_cancel();
 
 	/*
 	 * unshare_files() may not do anything, but we still need to account dmabufs against the

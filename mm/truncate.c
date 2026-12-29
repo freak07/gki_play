@@ -22,6 +22,10 @@
 #include <linux/shmem_fs.h>
 #include <linux/cleancache.h>
 #include <linux/rmap.h>
+#include <linux/uaccess.h>
+#ifdef CONFIG_ARM64
+#include <asm/virt.h>
+#endif
 #include "internal.h"
 
 #undef CREATE_TRACE_POINTS
@@ -210,6 +214,49 @@ static int try_folio_split_or_unmap(struct folio *folio, struct page *split_at,
 }
 
 /*
+ * Return true if the folio is at risk of being inaccessible, that is if the
+ * folio is pinned while pKVM is enabled.
+ */
+static bool folio_maybe_hyp_protected(struct folio *folio)
+{
+#ifdef CONFIG_ARM64
+	if (!is_pkvm_initialized())
+		return false;
+
+	return folio_test_swapbacked(folio) && folio_maybe_dma_pinned(folio);
+#else
+	return false;
+#endif
+}
+
+static void truncate_zero_range(struct folio *folio, size_t offset, size_t length)
+{
+	bool zeroed = false;
+	const void *zeroes;
+
+	if (!folio_maybe_hyp_protected(folio)) {
+		folio_zero_range(folio, offset, length);
+		return;
+	}
+
+	zeroes = page_address(ZERO_PAGE(0));
+	while (length) {
+		size_t len = min_t(size_t, length, PAGE_SIZE - offset_in_page(offset));
+		void *kaddr = kmap_local_folio(folio, offset);
+
+		if (!copy_to_kernel_nofault(kaddr, zeroes, len))
+			zeroed = true;
+
+		kunmap_local(kaddr);
+
+		offset += len;
+		length -= len;
+	}
+	if (zeroed)
+		flush_dcache_folio(folio);
+}
+
+/*
  * Handle partial folios.  The folio may be entirely within the
  * range if a split has raced with us.  If not, we zero the part of the
  * folio that's within the [start, end] range, and then split the folio if
@@ -249,7 +296,7 @@ bool truncate_inode_partial_folio(struct folio *folio, loff_t start, loff_t end)
 	 * anyway if the page split fails.
 	 */
 	if (!mapping_inaccessible(folio->mapping))
-		folio_zero_range(folio, offset, length);
+		truncate_zero_range(folio, offset, length);
 
 	cleancache_invalidate_page(folio->mapping, &folio->page);
 	if (folio_needs_release(folio))
@@ -266,30 +313,32 @@ bool truncate_inode_partial_folio(struct folio *folio, loff_t start, loff_t end)
 		 * for shmem truncate
 		 */
 		struct folio *folio2;
+		pgoff_t end_idx;
 
 		if (offset + length == size)
 			goto no_split;
 
-		split_at2 = folio_page(folio,
-				PAGE_ALIGN_DOWN(offset + length) / PAGE_SIZE);
-		folio2 = page_folio(split_at2);
-
-		if (!folio_try_get(folio2))
+		/*
+		 * After the first split at the start edge, the folio at the
+		 * end edge may be freed and reused concurrently.
+		 * __filemap_get_folio() looks up the straddler at end_idx
+		 * and returns it locked and ref'd with the mapping
+		 * validated.
+		 */
+		end_idx = (pos + offset + length) >> PAGE_SHIFT;
+		folio2 = __filemap_get_folio(folio->mapping, end_idx,
+					     FGP_LOCK | FGP_NOWAIT, 0);
+		if (IS_ERR(folio2))
 			goto no_split;
 
+		/* make sure folio2 is large */
 		if (!folio_test_large(folio2))
 			goto out;
 
-		if (!folio_trylock(folio2))
-			goto out;
-
-		/* make sure folio2 is large and does not change its mapping */
-		if (folio_test_large(folio2) &&
-		    folio2->mapping == folio->mapping)
-			try_folio_split_or_unmap(folio2, split_at2, min_order);
-
-		folio_unlock(folio2);
+		split_at2 = folio_page(folio2, (end_idx - folio2->index));
+		try_folio_split_or_unmap(folio2, split_at2, min_order);
 out:
+		folio_unlock(folio2);
 		folio_put(folio2);
 no_split:
 		return true;
@@ -901,8 +950,7 @@ void pagecache_isize_extended(struct inode *inode, loff_t from, loff_t to)
 		unsigned int offset, end;
 
 		offset = from - folio_pos(folio);
-		end = min_t(unsigned int, to - folio_pos(folio),
-			    folio_size(folio));
+		end = min_t(loff_t, to - folio_pos(folio), folio_size(folio));
 		folio_zero_segment(folio, offset, end);
 	}
 

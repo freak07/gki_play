@@ -802,6 +802,8 @@ static inline bool is_mergeable_vm_userfaultfd_ctx(struct vm_area_struct *vma,
 	return true;
 }
 
+#define vma_has_uffd_without_event_remap(vma) false
+
 static inline bool anon_vma_name_eq(struct anon_vma_name *anon_name1,
 				    struct anon_vma_name *anon_name2)
 {
@@ -1272,6 +1274,10 @@ static inline void userfaultfd_unmap_complete(struct mm_struct *mm,
 {
 }
 
+static inline void userfaultfd_unmap_abort(struct list_head *uf)
+{
+}
+
 # define ACCESS_PRIVATE(p, member) ((p)->member)
 
 static inline bool mm_flags_test(int flag, const struct mm_struct *mm)
@@ -1476,6 +1482,14 @@ static inline bool vma_is_ptshare_shadow(const struct vm_area_struct *vma)
 static inline int ptshare_unshare_vma_locked(struct vm_area_struct *vma)
 {
 	return 0;
+}
+
+static inline void ptshare_put_vma(struct vm_area_struct *vma)
+{
+}
+
+static inline void ptshare_abort_new_vma(struct vm_area_struct *vma)
+{
 }
 
 #endif	/* __MM_VMA_INTERNAL_H */
